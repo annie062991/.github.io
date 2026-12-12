@@ -2,6 +2,7 @@
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { MiniCup, PearlCup } from "./Cup";
 import { hashShopColor } from "./palette";
+import { fullShopName, matches } from "./shops";
 import SyncBar from "./SyncBar";
 import { getSnapshot, markChanged, subscribe } from "./sync";
 import {
@@ -12,12 +13,14 @@ import {
   topShops,
   topCombos,
   mostUsed,
+  loadAllDocs,
+  lastPrice,
 } from "./storage";
 
 const SUGAR_OPTIONS = ["無糖", "一分", "微糖", "半糖", "少糖", "全糖", "固定"];
 const ICE_OPTIONS = ["去冰", "微冰", "少冰", "正常", "常溫", "熱", "固定"];
 
-const FAVOR_SHOPS = ["麻古", "清心福全", "茶湯會", "八曜和茶", "自己來", "一沐日"];
+const FAVOR_SHOPS = ["麻古茶坊", "清心福全", "茶湯會", "八曜和茶", "自己來", "一沐日"];
 const FAVOR_ITEMS = ["梅子綠茶", "優多綠茶", "鐵觀音奶茶", "牧場黑烏龍 乳茶"];
 
 const CHIP_COUNT = 5; // 常用店家、品項各顯示幾個
@@ -34,8 +37,8 @@ const emptyRow = () => ({
   shop: "",
   item: "",
   price: "",
-  sugar: "無糖",
-  ice: "去冰",
+  sugar: "微糖",
+  ice: "微冰",
   isEco: false,
   isGift: false,
 });
@@ -226,8 +229,28 @@ function CupCounter({ name, count, onMinus, onPlus }) {
   );
 }
 
+// 打字時列出符合的名稱；還沒打、已經選好或沒有符合的，就列最常點的
+function pickChips(names, typed) {
+  const t = typed.trim();
+  const hits = t && !names.includes(t) ? names.filter((n) => matches(n, t)) : [];
+  return (hits.length ? hits : names).slice(0, CHIP_COUNT);
+}
+
 // ===== 一杯飲料的表單 =====
-function DrinkCard({ row: r, idx, update, remove, shopChips, itemChips }) {
+function DrinkCard({ row: r, idx, update, remove, history, shopNames, itemNames }) {
+  const shop = fullShopName(r.shop);
+  const shopItems = useMemo(() => mostUsed(history.map((d) => ({ ...d, rows: d.rows.filter((x) => x.shop === shop) })), "item"), [history, shop]);
+  // 先找這家店點過的品項；打的字在這家店找不到，再找全部的
+  const typedItem = r.item.trim();
+  const inShop = shopItems.length && (!typedItem || shopItems.some((n) => matches(n, typedItem)));
+  const shopChips = pickChips(shopNames, r.shop);
+  const itemChips = pickChips(inShop ? shopItems : itemNames, r.item);
+
+  // 選品項時帶入上次的金額；自己打過的金額不動
+  const pickItem = (item) => {
+    const untouched = !r.price || r.price === lastPrice(history, shop, r.item);
+    update({ item, ...(untouched && { price: lastPrice(history, shop, item) }) });
+  };
   const input =
     "w-full h-12 px-4 rounded-2xl bg-milk text-base placeholder:text-tea-mute/60 border border-transparent focus:border-tea outline-none";
   return (
@@ -247,7 +270,8 @@ function DrinkCard({ row: r, idx, update, remove, shopChips, itemChips }) {
           value={r.shop}
           aria-label="店家"
           onChange={(e) => update({ shop: e.target.value })}
-          placeholder="例如：可不可、50嵐、清心"
+          onFocus={(e) => e.target.select()}
+          placeholder="打一兩個字就會列出來"
           className={input}
         />
         <ChipRow>
@@ -264,12 +288,12 @@ function DrinkCard({ row: r, idx, update, remove, shopChips, itemChips }) {
           value={r.item}
           aria-label="品項"
           onChange={(e) => update({ item: e.target.value })}
-          placeholder="例如：熟成紅茶、珍奶、四季春"
+          placeholder="打一兩個字就會列出來"
           className={input}
         />
         <ChipRow>
           {itemChips.map((s) => (
-            <Chip key={s} active={r.item === s} onClick={() => update({ item: s })}>
+            <Chip key={s} active={r.item === s} onClick={() => pickItem(s)}>
               {s}
             </Chip>
           ))}
@@ -438,8 +462,11 @@ export default function App() {
   // 存檔後直接回到那個月的月曆
   const save = () => {
     const before = loadDay(dateStr)?.rows || [];
-    cleanRef.current = { dateStr, json: JSON.stringify(rows) };
-    storeDay(dateStr, filled);
+    const toSave = filled.map((r) => ({ ...r, shop: fullShopName(r.shop), item: r.item.trim() })); // 簡稱換成全名
+    const next = toSave.length ? toSave : [emptyRow()];
+    cleanRef.current = { dateStr, json: JSON.stringify(next) };
+    setRows(next);
+    storeDay(dateStr, toSave);
     const [y, m, d] = dateStr.split("-").map(Number);
     const text = filled.length ? `${m}/${d} 已存檔，共 ${filled.length} 杯` : `${m}/${d} 的紀錄已清空`;
     setUndo(filled.length || before.length ? { dateStr, rows: before, text } : null);
@@ -467,14 +494,15 @@ export default function App() {
   };
 
   /* eslint-disable react-hooks/exhaustive-deps -- storageRev 變了就要重讀 localStorage */
-  const shopChips = useMemo(() => {
-    const dynamic = mostUsed("shop", CHIP_COUNT);
-    return dynamic.length ? dynamic : FAVOR_SHOPS;
-  }, [storageRev]);
-  const itemChips = useMemo(() => {
-    const dynamic = mostUsed("item", CHIP_COUNT);
-    return dynamic.length ? dynamic : FAVOR_ITEMS;
-  }, [storageRev]);
+  const history = useMemo(() => loadAllDocs(), [storageRev]);
+  const shopNames = useMemo(() => {
+    const used = mostUsed(history, "shop");
+    return used.length ? used : FAVOR_SHOPS;
+  }, [history]);
+  const itemNames = useMemo(() => {
+    const used = mostUsed(history, "item");
+    return used.length ? used : FAVOR_ITEMS;
+  }, [history]);
   const yearStats = useMemo(() => buildYearStats(year), [year, storageRev]);
   /* eslint-enable react-hooks/exhaustive-deps */
 
@@ -553,8 +581,9 @@ export default function App() {
                 idx={idx}
                 update={(patch) => updateRow(idx, patch)}
                 remove={() => removeRow(idx)}
-                shopChips={shopChips}
-                itemChips={itemChips}
+                history={history}
+                shopNames={shopNames}
+                itemNames={itemNames}
               />
             ))}
 

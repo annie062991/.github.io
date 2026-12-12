@@ -185,12 +185,12 @@ export function buildYearStats(year) {
 }
 // ------- 最常用的店家或品項（杯數多、而且越近期的排越前面）-------
 const HALF_LIFE_DAYS = 45; // 每過 45 天，一杯的分量減半，最近喝的才排得上來
-export function mostUsed(field, limit) {
+export function mostUsed(docs, field) {
   const stats = new Map(); // 名稱 -> { score, last }
-  for (const dateStr of listDays()) {
+  for (const { dateStr, rows } of docs) {
     const age = Math.max(0, (Date.now() - new Date(`${dateStr}T00:00`)) / 86400000);
     const weight = 0.5 ** (age / HALF_LIFE_DAYS);
-    for (const r of loadDay(dateStr)?.rows || []) {
+    for (const r of rows) {
       const name = (r?.[field] || "").trim();
       if (!name) continue;
       const x = stats.get(name) || { score: 0, last: "" };
@@ -199,6 +199,20 @@ export function mostUsed(field, limit) {
   }
   return [...stats]
     .sort(([, a], [, b]) => b.score - a.score || b.last.localeCompare(a.last))
-    .slice(0, limit)
     .map(([name]) => name);
+}
+
+export function loadAllDocs() {
+  return listDays()
+    .map((d) => ({ dateStr: d, rows: loadDay(d)?.rows || [] }))
+    .sort((a, b) => a.dateStr.localeCompare(b.dateStr));
+}
+
+// 這家店這個品項最近一次的金額，沒有就回傳空字串
+export function lastPrice(docs, shop, item) {
+  for (let i = docs.length - 1; i >= 0; i--) {
+    const hit = docs[i].rows.find((r) => r.shop === shop && r.item === item && Number(r.price) > 0);
+    if (hit) return String(hit.price);
+  }
+  return "";
 }

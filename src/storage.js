@@ -120,7 +120,7 @@ export function topCombos(docs = [], n = 5) {
       const sugar = (r?.sugar || "").trim();
       const ice = (r?.ice || "").trim();
 
-      if (!shop && !item) continue;
+      if (!item) continue; // 刷卡補登的沒有品項，不列入組合排行
 
       const key = `${shop}｜${item}（${sugar}/${ice}）`;
       m.set(key, (m.get(key) || 0) + 1);

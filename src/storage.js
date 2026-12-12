@@ -1,5 +1,5 @@
 // src/storage.js
-const KEY_PREFIX = "tea-archive-pro::day::";
+export const KEY_PREFIX = "tea-archive-pro::day::";
 
 function dayKey(dateStr) {
   return `${KEY_PREFIX}${dateStr}`;
@@ -27,6 +27,11 @@ export function saveDay(dateStr, rows) {
 }
 export function deleteDay(dateStr) {
   localStorage.removeItem(dayKey(dateStr));
+}
+export function listDays() {
+  return Object.keys(localStorage)
+    .filter((k) => k.startsWith(KEY_PREFIX))
+    .map((k) => k.slice(KEY_PREFIX.length));
 }
 // ------- helpers -------
 function calcFinalPrice(row) {

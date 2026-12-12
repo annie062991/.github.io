@@ -1,8 +1,19 @@
 // src/App.jsx
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { MiniCup, PearlCup } from "./Cup";
 import { hashShopColor } from "./palette";
-import { loadDay, saveDay, loadYearDocs, deleteDay, buildYearStats, topShops, topCombos, weekdayHistogram, collectUniqueShopsByCount,
-  collectUniqueItems, } from "./storage";
+import SyncBar from "./SyncBar";
+import { getSnapshot, markChanged, subscribe } from "./sync";
+import {
+  loadDay,
+  saveDay,
+  deleteDay,
+  buildYearStats,
+  topShops,
+  topCombos,
+  collectUniqueShopsByCount,
+  collectUniqueItems,
+} from "./storage";
 
 const SUGAR_OPTIONS = ["無糖", "一分", "微糖", "半糖", "少糖", "全糖", "固定"];
 const ICE_OPTIONS = ["去冰", "微冰", "少冰", "正常", "常溫", "熱", "固定"];
@@ -10,6 +21,19 @@ const ICE_OPTIONS = ["去冰", "微冰", "少冰", "正常", "常溫", "熱", "�
 const FAVOR_SHOPS = ["麻古", "清心福全", "茶湯會", "八曜和茶", "自己來", "一沐日"];
 const FAVOR_ITEMS = ["梅子綠茶", "優多綠茶", "鐵觀音奶茶", "牧場黑烏龍 乳茶"];
 
+const ECO_GOAL = 6;
+const EQUIVS = [
+  { name: "日本來回機票", price: 15000, unit: "張", icon: "✈️" },
+  { name: "Nintendo Switch 2", price: 12000, unit: "台", icon: "🎮" },
+];
+
+const TABS = [
+  { key: "form", label: "記一杯", title: "對戰記錄" },
+  { key: "calendar", label: "月曆", title: "奶茶怪出戰紀錄" },
+  { key: "insights", label: "分析", title: "戰況分析" },
+];
+
+const WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"];
 
 const emptyRow = () => ({
   shop: "",
@@ -20,6 +44,7 @@ const emptyRow = () => ({
   isEco: false,
   isGift: false,
 });
+
 function isRowFilled(r) {
   if (!r || typeof r !== "object") return false;
   const shop = (r.shop || "").trim();
@@ -29,59 +54,51 @@ function isRowFilled(r) {
   return Boolean(shop || item || price || r.isEco || r.isGift);
 }
 
-// ===== 工具：日期轉字串 =====
+// ===== 日期工具 =====
 function toDateStr(d) {
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, "0");
   const dd = String(d.getDate()).padStart(2, "0");
   return `${y}-${m}-${dd}`;
 }
-function todayStr() {
-  return toDateStr(new Date());
+const todayStr = () => toDateStr(new Date());
+function parseDate(s) {
+  const [y, m, d] = s.split("-").map(Number);
+  return new Date(y, m - 1, d);
 }
+function shiftDate(s, days) {
+  const d = parseDate(s);
+  d.setDate(d.getDate() + days);
+  return toDateStr(d);
+}
+const weekdayOf = (s) => `週${WEEKDAYS[(parseDate(s).getDay() + 6) % 7]}`;
 
-// ===== 計算實付金額（App 端用來顯示）=====
+// ===== 計算實付金額 =====
 function calcFinalPrice(row) {
   const p = Number(row?.price) || 0;
   if (row?.isGift) return 0;
   if (row?.isEco) return Math.max(0, p - 5);
   return p;
 }
+const sumSpend = (rows) => rows.reduce((acc, r) => acc + calcFinalPrice(r), 0);
+const shopColor = (shop) => hashShopColor(shop).barStyle.backgroundColor;
+const taste = (x) => [x.sugar, x.ice].filter(Boolean).join("・");
 
+// ===== 小元件 =====
+const CARD = "bg-milk-light rounded-3xl shadow-[0_2px_16px_rgba(110,69,40,0.08)]";
 
-// ===== 建立月份日曆資料（吃 docs）=====
-// 回傳：{ "YYYY-MM-DD": { doc, count, spend } }
-function buildMonthMap(docs, ym) {
-  const map = {};
-
-  for (const doc of Array.isArray(docs) ? docs : []) {
-    const ds = doc?.dateStr;
-    if (!ds || !ds.startsWith(`${ym}-`)) continue;
-
-    const rows = Array.isArray(doc?.rows) ? doc.rows : [];
-    if (rows.length === 0) continue;
-
-    const count = rows.length;
-    const spend = rows.reduce((acc, r) => acc + calcFinalPrice(r), 0);
-
-    map[ds] = { doc, count, spend };
-  }
-
-  return map;
+function Card({ className = "", children }) {
+  return <section className={`${CARD} p-5 sm:p-7 ${className}`}>{children}</section>;
 }
 
-
-
-function IconBtn({ title, onClick, children, danger = false }) {
+function Chip({ active, onClick, children }) {
   return (
     <button
-      title={title}
       onClick={onClick}
+      aria-pressed={active}
       className={[
-        "h-10 w-10 rounded-2xl border font-black shadow-sm active:scale-[0.98]",
-        danger
-          ? "border-red-200 bg-red-50 text-red-500"
-          : "border-[#EADBC8] bg-white text-[#8B5E3C]",
+        "shrink-0 h-10 px-4 rounded-full text-sm transition-colors",
+        active ? "bg-tea text-white font-semibold" : "bg-milk text-tea-deep hover:bg-milk-line",
       ].join(" ")}
     >
       {children}
@@ -89,875 +106,580 @@ function IconBtn({ title, onClick, children, danger = false }) {
   );
 }
 
-function BottomNav({ tab, setTab }) {
-  const item = (k, label, icon) => (
+function ChipRow({ children }) {
+  return (
+    <div className="no-scrollbar -mx-5 sm:mx-0 px-5 sm:px-0 flex sm:flex-wrap gap-2 overflow-x-auto">{children}</div>
+  );
+}
+
+function Field({ label, children }) {
+  return (
+    <div className="min-w-0 space-y-2.5">
+      <p className="text-sm font-semibold text-tea-mute">{label}</p>
+      {children}
+    </div>
+  );
+}
+
+function Stepper({ onPrev, onNext, prevLabel, nextLabel, children }) {
+  const btn =
+    "h-11 w-11 shrink-0 rounded-full bg-milk-light text-tea text-xl shadow-sm active:scale-95 transition-transform";
+  return (
+    <div className="flex items-center justify-between gap-3">
+      <button onClick={onPrev} aria-label={prevLabel} className={btn}>
+        ‹
+      </button>
+      <div className="min-w-0 text-center">{children}</div>
+      <button onClick={onNext} aria-label={nextLabel} className={btn}>
+        ›
+      </button>
+    </div>
+  );
+}
+
+function Ranking({ title, list, unit, render }) {
+  const max = list[0]?.count || 1;
+  return (
+    <div className="min-w-0">
+      <h3 className="text-sm font-semibold text-tea-mute mb-3">{title}</h3>
+      {list.length ? (
+        <ol className="space-y-3.5">
+          {list.map((x, i) => (
+            <li key={i}>
+              <div className="flex items-baseline justify-between gap-3">
+                {render(x)}
+                <span className="shrink-0 font-round text-tea tabular-nums">
+                  {x.count} {unit}
+                </span>
+              </div>
+              <div className="mt-1.5 h-2 rounded-full bg-milk overflow-hidden">
+                <div
+                  className="h-full rounded-full"
+                  style={{ width: `${(x.count / max) * 100}%`, backgroundColor: shopColor(x.shop) }}
+                />
+              </div>
+            </li>
+          ))}
+        </ol>
+      ) : (
+        <p className="text-sm text-tea-mute">還沒有紀錄</p>
+      )}
+    </div>
+  );
+}
+
+const renderShop = (x) => <span className="min-w-0 truncate font-semibold">{x.shop}</span>;
+const renderCombo = (x) => (
+  <span className="min-w-0">
+    <span className="font-semibold">{x.item || "（未填品項）"}</span>
+    <span className="block text-xs text-tea-mute">{[x.shop, taste(x)].filter(Boolean).join("・")}</span>
+  </span>
+);
+
+function Stat({ label, value, unit }) {
+  return (
+    <div>
+      <p className="text-sm text-tea-mute">{label}</p>
+      <p className="font-round text-3xl mt-0.5 tabular-nums">
+        {value}
+        {unit && <span className="text-sm text-tea-mute ml-1">{unit}</span>}
+      </p>
+    </div>
+  );
+}
+
+function TabButtons({ tab, setTab, mobile }) {
+  return TABS.map((t) => (
     <button
-      onClick={() => setTab(k)}
+      key={t.key}
+      onClick={() => setTab(t.key)}
+      aria-current={tab === t.key ? "page" : undefined}
       className={[
-        "flex-1 h-16 flex flex-col items-center justify-center gap-1 font-black",
-        tab === k ? "text-[#8B5E3C]" : "text-[#8B5E3C]/40",
+        "h-11 px-5 rounded-full text-sm transition-colors",
+        mobile ? "flex-1" : "",
+        tab === t.key ? "bg-tea text-white font-semibold" : "text-tea-deep hover:bg-milk",
       ].join(" ")}
     >
-      <div className="text-xl">{icon}</div>
-      <div className="text-[11px] tracking-widest">{label}</div>
+      {t.label}
     </button>
-  );
+  ));
+}
 
+// ===== 一杯飲料的表單 =====
+function DrinkCard({ row: r, idx, update, remove, shopChips, itemChips }) {
+  const input =
+    "w-full h-12 px-4 rounded-2xl bg-milk text-base placeholder:text-tea-mute/60 border border-transparent focus:border-tea outline-none";
   return (
-    <div className="fixed bottom-0 left-0 right-0 z-50">
-      <div className="max-w-5xl mx-auto px-6 pb-5">
-        <div className="bg-[#FDFCFB] rounded-[2.2rem] border border-[#EADBC8] shadow-[0_10px_40px_rgba(67,40,24,0.12)] overflow-hidden">
-          <div className="flex">
-            {item("form", "對戰記錄", "🧾")}
-            {item("calendar", "奶茶怪出戰紀錄", "🗓️")}
-            {item("insights", "戰況分析", "📊")}
-          </div>
+    <Card className="space-y-6">
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-2.5">
+          <MiniCup color={r.shop ? shopColor(r.shop) : "#E8D9C6"} className="h-8" />
+          <h2 className="font-round text-lg">第 {idx + 1} 杯</h2>
         </div>
+        <button onClick={remove} title="刪除" className="h-10 px-3 rounded-full text-sm text-red-700 hover:bg-red-50">
+          刪除
+        </button>
       </div>
-      <div className="h-2" />
-    </div>
+
+      <Field label="店家">
+        <input
+          value={r.shop}
+          aria-label="店家"
+          onChange={(e) => update({ shop: e.target.value })}
+          placeholder="例如：可不可、50嵐、清心"
+          className={input}
+        />
+        <ChipRow>
+          {shopChips.map((s) => (
+            <Chip key={s} active={r.shop === s} onClick={() => update({ shop: s })}>
+              {s}
+            </Chip>
+          ))}
+        </ChipRow>
+      </Field>
+
+      <Field label="品項">
+        <input
+          value={r.item}
+          aria-label="品項"
+          onChange={(e) => update({ item: e.target.value })}
+          placeholder="例如：熟成紅茶、珍奶、四季春"
+          className={input}
+        />
+        <ChipRow>
+          {itemChips.map((s) => (
+            <Chip key={s} active={r.item === s} onClick={() => update({ item: s })}>
+              {s}
+            </Chip>
+          ))}
+        </ChipRow>
+      </Field>
+
+      <div className="grid sm:grid-cols-2 gap-6">
+        <Field label="甜度">
+          <ChipRow>
+            {SUGAR_OPTIONS.map((s) => (
+              <Chip key={s} active={r.sugar === s} onClick={() => update({ sugar: s })}>
+                {s}
+              </Chip>
+            ))}
+          </ChipRow>
+        </Field>
+        <Field label="冰塊">
+          <ChipRow>
+            {ICE_OPTIONS.map((s) => (
+              <Chip key={s} active={r.ice === s} onClick={() => update({ ice: s })}>
+                {s}
+              </Chip>
+            ))}
+          </ChipRow>
+        </Field>
+      </div>
+
+      <Field label="金額">
+        <div className="flex items-center gap-4">
+          <div className="relative flex-1">
+            <span className="absolute left-4 top-1/2 -translate-y-1/2 text-tea-mute">$</span>
+            <input
+              inputMode="numeric"
+              aria-label="金額"
+              value={r.price}
+              onChange={(e) => update({ price: e.target.value.replace(/[^\d]/g, "") })}
+              placeholder="0"
+              className={`${input} !pl-9`}
+            />
+          </div>
+          <p className="shrink-0 text-sm text-tea-mute">
+            實付 <span className="font-round text-2xl text-ink tabular-nums">${calcFinalPrice(r)}</span>
+          </p>
+        </div>
+        <div className="flex gap-2">
+          <button
+            onClick={() => update({ isEco: !r.isEco })}
+            aria-pressed={r.isEco}
+            className={[
+              "flex-1 h-11 rounded-full text-sm transition-colors",
+              r.isEco ? "bg-leaf text-white font-semibold" : "bg-leaf-soft text-leaf",
+            ].join(" ")}
+          >
+            🌿 環保杯 −5
+          </button>
+          <button
+            onClick={() => update({ isGift: !r.isGift })}
+            aria-pressed={r.isGift}
+            className={[
+              "flex-1 h-11 rounded-full text-sm transition-colors",
+              r.isGift ? "bg-honey text-white font-semibold" : "bg-honey-soft text-honey",
+            ].join(" ")}
+          >
+            🎁 別人請客
+          </button>
+        </div>
+      </Field>
+    </Card>
+  );
+}
+
+// ===== 月曆的一天 =====
+function DayCell({ day, rows, isToday, onClick }) {
+  const n = rows.length;
+  const show = rows.slice(0, n > 4 ? 3 : 4);
+  return (
+    <button
+      onClick={onClick}
+      aria-label={`${day} 日，${n} 杯`}
+      className={[
+        "min-w-0 h-[76px] sm:h-28 p-1 sm:p-2 rounded-xl sm:rounded-2xl",
+        "flex flex-col items-center sm:items-start transition-colors",
+        n ? "bg-milk hover:bg-milk-line" : "hover:bg-milk/60",
+      ].join(" ")}
+    >
+      <span
+        className={[
+          "font-round text-xs sm:text-sm h-5 sm:h-6 min-w-[20px] sm:min-w-[24px] px-1 rounded-full",
+          "flex items-center justify-center tabular-nums",
+          isToday ? "bg-tea text-white" : n ? "text-ink" : "text-tea-mute",
+        ].join(" ")}
+      >
+        {day}
+      </span>
+      {n > 0 && (
+        <>
+          <span
+            className={[
+              "mt-0.5 sm:mt-1 grid justify-items-center items-center gap-x-0.5 sm:flex sm:gap-1",
+              n > 1 ? "grid-cols-2" : "grid-cols-1",
+            ].join(" ")}
+          >
+            {show.map((r, i) => (
+              <MiniCup key={i} color={shopColor(r.shop)} className={n > 1 ? "h-[21px] sm:h-7" : "h-8"} />
+            ))}
+            {n > 4 && <span className="text-[10px] sm:text-xs font-semibold text-tea">+{n - 3}</span>}
+          </span>
+          <span className="hidden sm:block w-full mt-auto truncate text-left text-xs text-tea-deep">
+            {[...new Set(rows.map((r) => r.shop).filter(Boolean))].join("、")}
+          </span>
+        </>
+      )}
+    </button>
   );
 }
 
 export default function App() {
   const [tab, setTab] = useState("form");
-  const [storageRev, setStorageRev] = useState(0);
-  // 表單日期
-  const [dateStr, setDateStr] = useState(() => todayStr());
+  const [savedRev, setSavedRev] = useState(0);
+  const { rev: cloudRev } = useSyncExternalStore(subscribe, getSnapshot);
+  const storageRev = `${savedRev}-${cloudRev}`; // 本機存檔或雲端更新都要重算
 
-  // 月曆 / 分析：年月
+  const [dateStr, setDateStr] = useState(() => todayStr());
   const now = new Date();
   const [year, setYear] = useState(now.getFullYear());
   const [month, setMonth] = useState(now.getMonth() + 1); // 1..12
-
-  // 表單狀態
   const [rows, setRows] = useState([emptyRow()]);
-  const [activeIdx, setActiveIdx] = useState(0);
+  const [justSaved, setJustSaved] = useState(false);
 
+  // 最後一次載入或存檔時的表單內容，用來判斷有沒有還沒存的修改
+  const cleanRef = useRef({ dateStr: "", json: "" });
+  const hasUnsaved = () => cleanRef.current.json !== JSON.stringify(rows);
 
-  // 讀當天資料（如果有）
+  // 讀當天資料（如果有）；雲端有更新時也重讀，但不蓋掉正在輸入的內容
   useEffect(() => {
+    if (cleanRef.current.dateStr === dateStr && hasUnsaved()) return;
     const doc = loadDay(dateStr);
-    if (doc?.rows?.length) {
-      setRows(doc.rows.map((r) => ({ ...r, price: String(r.price ?? "") })));
-      setActiveIdx(0);
-    } else {
-      setRows([emptyRow()]);
-      setActiveIdx(0);
-    }
-  }, [dateStr]);
+    const next = doc?.rows?.length
+      ? doc.rows.map((r) => ({ ...r, price: String(r.price ?? "") }))
+      : [emptyRow()];
+    cleanRef.current = { dateStr, json: JSON.stringify(next) };
+    setRows(next);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dateStr, cloudRev]);
 
-  // 表單摘要
-  const summary = useMemo(() => {
+  useEffect(() => {
+    if (!justSaved) return;
+    const t = setTimeout(() => setJustSaved(false), 1800);
+    return () => clearTimeout(t);
+  }, [justSaved]);
+
+  // 換日期前，提醒還沒存檔的內容；回傳有沒有換成功
+  const goDate = (ds) => {
+    if (!ds || ds === dateStr) return true;
+    if (hasUnsaved() && !window.confirm("這天還沒存檔，要放棄修改嗎？")) return false;
+    setDateStr(ds);
+    return true;
+  };
+
   const filled = rows.filter(isRowFilled);
-  const count = filled.length;
-  const spend = filled.reduce((acc, r) => acc + calcFinalPrice(r), 0);
-  return { count, spend };
-}, [rows]);
-
-  const updateRow = (idx, patch) => {
-    setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, ...patch } : r)));
-  };
-
-  const addRow = () => {
-    setRows((prev) => [...prev, emptyRow()]);
-    setActiveIdx(rows.length);
-  };
-
-  const removeRow = (idx) => {
+  const updateRow = (idx, patch) => setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, ...patch } : r)));
+  const addRow = () => setRows((prev) => [...prev, emptyRow()]);
+  const removeRow = (idx) =>
     setRows((prev) => {
       const next = prev.filter((_, i) => i !== idx);
       return next.length ? next : [emptyRow()];
     });
-    setActiveIdx((p) => (idx === p ? Math.max(0, p - 1) : p > idx ? p - 1 : p));
+
+  const save = () => {
+    if (filled.length === 0) deleteDay(dateStr); // 清空就直接刪除那天紀錄
+    else saveDay(dateStr, filled);
+    cleanRef.current = { dateStr, json: JSON.stringify(rows) };
+    markChanged(dateStr);
+    setSavedRev((v) => v + 1); // 讓月曆、分析立刻更新
+    setJustSaved(true);
   };
 
-  const resetRow = (idx) => updateRow(idx, emptyRow());
+  /* eslint-disable react-hooks/exhaustive-deps -- storageRev 變了就要重讀 localStorage */
+  const shopChips = useMemo(() => {
+    const dynamic = collectUniqueShopsByCount(12);
+    return dynamic.length ? dynamic : FAVOR_SHOPS;
+  }, [storageRev]);
+  const itemChips = useMemo(() => {
+    const dynamic = collectUniqueItems(12);
+    return dynamic.length ? dynamic : FAVOR_ITEMS;
+  }, [storageRev]);
+  const yearStats = useMemo(() => buildYearStats(year), [year, storageRev]);
+  /* eslint-enable react-hooks/exhaustive-deps */
 
-  const saveLocal = () => {
-  const cleaned = rows.filter(isRowFilled);
-  if (cleaned.length === 0) {
-    deleteDay(dateStr); // ✅ 直接刪除那天紀錄
-  } else {
-    saveDay(dateStr, cleaned);
-  }
-  setStorageRev((v) => v + 1); // ✅ 讓日曆/分析立刻更新
-  alert("已存檔 ✅");
-};
-const shopChips = useMemo(() => {
-  const dynamic = collectUniqueShopsByCount(12);
-  return dynamic.length ? dynamic : FAVOR_SHOPS; // 沒資料才用預設
-}, [storageRev]);
+  const docs = yearStats.docs;
+  const ym = `${year}-${String(month).padStart(2, "0")}`;
+  const monthDocs = docs.filter((d) => d.dateStr.startsWith(`${ym}-`) && d.rows.length);
+  const monthRows = monthDocs.flatMap((d) => d.rows);
+  const rowsByDate = Object.fromEntries(monthDocs.map((d) => [d.dateStr, d.rows]));
 
-const itemChips = useMemo(() => {
-  const dynamic = collectUniqueItems(12);
-  return dynamic.length ? dynamic : FAVOR_ITEMS;
-}, [storageRev]);
+  const startWeekday = (new Date(year, month - 1, 1).getDay() + 6) % 7;
+  const daysInMonth = new Date(year, month, 0).getDate();
+  const shiftMonth = (n) => {
+    const d = new Date(year, month - 1 + n, 1);
+    setYear(d.getFullYear());
+    setMonth(d.getMonth() + 1);
+  };
 
- // ===== Insights data (year stats) =====
-const yearDocs = useMemo(() => loadYearDocs(year), [year, storageRev]);
-const yearStats = useMemo(() => buildYearStats(year), [year, storageRev]);
-const docs = yearStats?.docs || [];
-const streak = yearStats?.bestStreakDays ?? 0;
-
-// 年度 Top 店家 / Top 組合
-const topShopList = useMemo(() => topShops(docs, 5), [docs]);
-const topComboList = useMemo(() => topCombos(docs, 5), [docs]);
-const weekHist = useMemo(() => weekdayHistogram(docs), [docs]);
-
-// ✅ 本月 YYYY-MM（給月篩選 & 顯示用）
-const ym = useMemo(() => {
-  return `${year}-${String(month).padStart(2, "0")}`;}, [year, month]);
-
-// ✅ 本月 docs（只抓這個月有存檔的日子）
-const monthDocs = useMemo(() => {
-  return docs.filter((d) => (d?.dateStr || "").startsWith(`${ym}-`));
-}, [docs, ym]);
-
-// ===== Calendar data (month map) =====
-const monthMap = useMemo(() => buildMonthMap(monthDocs, year, month), [monthDocs, year, month]);
-
-const firstDayOfMonth = new Date(year, month - 1, 1);
-const startWeekday = (new Date(year, month - 1, 1).getDay() + 6) % 7;
-const daysInMonth = new Date(year, month, 0).getDate();
-
-// ✅ 本月杯數 / 花費（從 monthMap 算）
-
-const monthCups = useMemo(
-  () => Object.values(monthMap).reduce((a, v) => a + (v?.count || 0), 0),
-  [monthMap]
-);
-
-const monthSpend = useMemo(() => {
-  return Object.values(monthMap).reduce((a, v) => a + (v?.spend || 0), 0);
-}, [monthMap]);
-
-
-
-// ✅ 本月 Top 店家 / Top 組合
-const monthTopShops = useMemo(() => topShops(monthDocs, 3), [monthDocs]);
-const monthTopCombos = useMemo(() => topCombos(monthDocs, 3), [monthDocs]);
-
-// ✅ 年度 Top 店家 / Top 組合
-const yearTopShops = useMemo(() => topShops(docs, 5), [docs]);
-const yearTopCombos = useMemo(() => topCombos(docs, 5), [docs]);
-
-
-// ✅ 本月環保次數（isEco）
-const monthEcoCount = useMemo(() => {
-  let n = 0;
-  for (const d of monthDocs) {
-    const rows = Array.isArray(d?.rows) ? d.rows : [];
-    for (const r of rows) if (r?.isEco) n += 1;
-  }
-  return n;
-}, [monthDocs]);
-// ✅ 省下多少錢（每次環保杯 -5 元）
-const monthEcoSaved = useMemo(() => {
-  let saved = 0;
-  for (const d of monthDocs) {
-    const rows = Array.isArray(d?.rows) ? d.rows : [];
-    for (const r of rows) {
-      if (r?.isGift) continue;
-      if (r?.isEco) saved += 5;
-    }
-  }
-  return saved;
-}, [monthDocs]);
-// ✅ 本月環保目標（照你圖：6）
-const ECO_GOAL = 6;
-
-// ✅ 達成率
-const ecoRate = useMemo(() => {
-  if (ECO_GOAL <= 0) return 0;
-  return Math.min(100, Math.round((monthEcoCount / ECO_GOAL) * 100));
-}, [monthEcoCount]);
-
-// ✅ 你喝掉...（用省下的錢換算）
-const EQUIVS = [
-  { name: "日本來回機票", price: 15000, unit: "張", icon: "✈️" },
-  { name: "Nintendo Switch 2", price: 12000, unit: "台", icon: "🎮" },
-];
-
-const equivProgress = useMemo(() => {
-  return EQUIVS.map((x) => {
-    const ratio = x.price > 0 ? monthEcoSaved / x.price : 0;
-    return { ...x, ratio };
-  });
-}, [monthEcoSaved]);
-
-
-
-    () => Object.values(monthMap).reduce((a, v) => a + (v?.spend || 0), 0),
-    [monthMap];
+  // 環保杯：每次省 5 元（請客那杯不算省）
+  const ecoCount = monthRows.filter((r) => r.isEco).length;
+  const ecoSaved = monthRows.filter((r) => r.isEco && !r.isGift).length * 5;
+  const ecoRate = Math.min(100, Math.round((ecoCount / ECO_GOAL) * 100));
 
   return (
-    <div className="min-h-screen bg-[#F7F1EA] text-[#432818] pb-28">
-{/* Top header card */}
-<header className="sticky top-0 z-40 bg-gradient-to-b from-[#FDFCFB] to-[#FDFCFB]/80 backdrop-blur border-b border-[#EADBC8]">
-  <div className="max-w-5xl mx-auto px-6 py-5">
-    <div className="bg-[#FDFCFB] rounded-[2.5rem] border border-[#EADBC8] shadow-[0_8px_30px_rgba(67,40,24,0.08)] px-7 py-6">
-      <div className="flex items-center justify-between gap-4">
-        <div className="min-w-0">
-          <p className="text-[11px] font-black text-[#8B5E3C]/60 tracking-widest">
-            TEA ARCHIVE PRO
-          </p>
-          <h1 className="text-2xl font-black tracking-tight mt-1">
-            {tab === "form" ? "對戰記錄" : tab === "calendar" ? "奶茶怪出戰紀錄" : "對戰記錄"}
-          </h1>
-          <p className="text-[11px] font-black text-[#8B5E3C]/60 mt-2">
-            {tab === "form"
-              ? `${dateStr} · 今天喝幾杯、花多少，一眼就懂`
-              : tab === "calendar"
-              ? `${year}-${String(month).padStart(2, "0")} · 對戰記錄`
-              : `${year} · 年度統計與最愛紀錄`}
-          </p>
-        </div>
-
-        {tab === "form" ? (
-          <button
-            onClick={saveLocal}
-            className="h-11 px-6 rounded-2xl bg-[#8B5E3C] text-white font-black text-sm shadow-md active:scale-[0.98]"
-          >
-            存檔
-          </button>
-        ) : (
-          <div className="flex gap-2">
-            <button
-              onClick={() => {
-                if (tab === "calendar") {
-                  const d = new Date(year, month - 2, 1);
-                  setYear(d.getFullYear());
-                  setMonth(d.getMonth() + 1);
-                } else {
-                  setYear((y) => y - 1);
-                }
-              }}
-              className="h-11 w-11 rounded-2xl border border-[#EADBC8] bg-white text-[#8B5E3C] font-black shadow-sm active:scale-[0.98]"
-              title="上一個"
-            >
-              ←
-            </button>
-            <button
-              onClick={() => {
-                if (tab === "calendar") {
-                  const d = new Date(year, month, 1);
-                  setYear(d.getFullYear());
-                  setMonth(d.getMonth() + 1);
-                } else {
-                  setYear((y) => y + 1);
-                }
-              }}
-              className="h-11 w-11 rounded-2xl border border-[#EADBC8] bg-white text-[#8B5E3C] font-black shadow-sm active:scale-[0.98]"
-              title="下一個"
-            >
-              →
-            </button>
+    <div className="min-h-screen pb-28 sm:pb-12">
+      <header className="sticky top-0 z-40 bg-milk pt-[env(safe-area-inset-top)]">
+        <div className="max-w-3xl mx-auto px-4 h-16 flex items-center justify-between gap-3">
+          <div className="min-w-0 sm:w-44">
+            <h1 className="font-round text-xl leading-tight truncate">{TABS.find((t) => t.key === tab).title}</h1>
+            <SyncBar />
           </div>
-        )}
-      </div>
-
-      {/* Summary strip */}
-      <div className="mt-5 grid grid-cols-3 gap-3">
-        <div className="bg-[#F7F1EA] rounded-2xl border border-[#EADBC8] px-5 py-4">
-          <p className="text-[10px] font-black text-[#8B5E3C]/60 tracking-widest">
-            {tab === "form" ? "今日杯數" : tab === "calendar" ? "本月飲用" : "年度飲用"}
-          </p>
-          <p className="text-2xl font-black mt-1 text-[#8B5E3C]">
-            {tab === "form" ? summary.count : tab === "calendar" ? monthCups : yearStats.totalCups}
-            <span className="text-xs font-black opacity-40 ml-1">杯</span>
-          </p>
+          <nav className="hidden sm:flex gap-1 p-1 rounded-full bg-milk-light shadow-sm">
+            <TabButtons tab={tab} setTab={setTab} />
+          </nav>
+          <div className={tab === "form" ? "sm:w-44 text-right" : "hidden sm:block sm:w-44"}>
+            {tab === "form" && (
+              <button
+                onClick={save}
+                className={[
+                  "h-11 px-6 rounded-full text-white font-semibold whitespace-nowrap active:scale-95 transition",
+                  justSaved ? "bg-leaf" : "bg-tea hover:bg-tea-deep",
+                ].join(" ")}
+              >
+                {justSaved ? "已存檔" : "存檔"}
+              </button>
+            )}
+          </div>
         </div>
+      </header>
 
-        <div className="bg-[#F7F1EA] rounded-2xl border border-[#EADBC8] px-5 py-4">
-          <p className="text-[10px] font-black text-[#8B5E3C]/60 tracking-widest">
-            {tab === "form" ? "今日花費" : tab === "calendar" ? "本月花費" : "年度花費"}
-          </p>
-          <p className="text-2xl font-black mt-1 text-[#8B5E3C]">
-            {tab === "form" ? summary.spend : tab === "calendar" ? monthSpend : yearStats.totalSpend}
-            <span className="text-xs font-black opacity-40 ml-1">元</span>
-          </p>
-        </div>
-
-        <div className="bg-[#F7F1EA] rounded-2xl border border-[#EADBC8] px-5 py-4">
-          <p className="text-[10px] font-black text-[#8B5E3C]/60 tracking-widest">
-            {tab === "form" ? "快速切換" : tab === "calendar" ? "點日期" : "最高連續"}
-          </p>
-          <p className="text-2xl font-black mt-1 text-[#8B5E3C]">
-            {tab === "form" ? "今天" : tab === "calendar" ? "進表單" : streak}
-            <span className="text-xs font-black opacity-40 ml-1">
-              {tab === "insights" ? "天" : ""}
-            </span>
-          </p>
-        </div>
-      </div>
-
-      {/* ✅ Tabs（放這裡！） */}
-      <div className="mt-4 flex gap-2">
-        {[
-          { key: "form", label: "表單" },
-          { key: "calendar", label: "月曆" },
-          { key: "insights", label: "分析" },
-        ].map((t) => (
-          <button
-            key={t.key}
-            onClick={() => setTab(t.key)}
-            className={[
-              "px-5 h-11 rounded-full font-black text-sm border transition-all",
-              tab === t.key
-                ? "bg-[#8B5E3C] text-white border-[#8B5E3C] shadow"
-                : "bg-white text-[#AF8F6F] border-[#EADBC8]",
-            ].join(" ")}
-          >
-            {t.label}
-          </button>
-        ))}
-      </div>
-    </div>
-  </div>
-</header>
-
-
-      
-      {/* Pages */}
-      <main className="max-w-5xl mx-auto px-6 py-7 space-y-6">
+      <main className="max-w-3xl mx-auto px-4 pt-3 space-y-4">
         {tab === "form" && (
           <>
-            {rows.map((r, idx) => {
-              const finalPrice = calcFinalPrice(r);
-              const isActive = idx === activeIdx;
+            <Stepper
+              onPrev={() => goDate(shiftDate(dateStr, -1))}
+              onNext={() => goDate(shiftDate(dateStr, 1))}
+              prevLabel="前一天"
+              nextLabel="後一天"
+            >
+              <label className="relative inline-block cursor-pointer">
+                <span className="font-round text-2xl">
+                  {Number(dateStr.slice(5, 7))}月{Number(dateStr.slice(8))}日
+                  <span className="text-base text-tea-mute ml-2">
+                    {dateStr === todayStr() ? "今天" : weekdayOf(dateStr)}
+                  </span>
+                </span>
+                <input
+                  type="date"
+                  aria-label="選擇日期"
+                  value={dateStr}
+                  onChange={(e) => goDate(e.target.value)}
+                  onClick={(e) => e.currentTarget.showPicker?.()}
+                  className="absolute inset-0 w-full opacity-0 cursor-pointer"
+                />
+              </label>
+              <p className="text-sm text-tea-mute">
+                {filled.length ? `${filled.length} 杯・$${sumSpend(filled)}` : "這天還沒有紀錄"}
+              </p>
+            </Stepper>
 
-              return (
-                <section
-                  key={idx}
-                  onClick={() => setActiveIdx(idx)}
-                  className={[
-                    "bg-[#FDFCFB] rounded-[2.5rem] border-2 transition-all",
-                    "shadow-[0_8px_30px_rgba(67,40,24,0.06)]",
-                    isActive ? "border-[#8B5E3C]" : "border-[#EADBC8]",
-                  ].join(" ")}
-                >
-                  <div className="px-8 pt-7 pb-7">
-                    <div className="flex items-center justify-between">
-                      <p className="text-[11px] font-black text-[#8B5E3C]/40 tracking-widest">
-                        飲品 {String(idx + 1).padStart(2, "0")}
-                      </p>
-                      <div className="flex gap-2">
-                        <IconBtn
-                          title="重設"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            resetRow(idx);
-                          }}
-                        >
-                          ↺
-                        </IconBtn>
-                        <IconBtn
-                          title="刪除"
-                          danger
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            removeRow(idx);
-                          }}
-                        >
-                          🗑
-                        </IconBtn>
-                      </div>
-                    </div>
-
-                    {/* Shop */}
-                    <div className="mt-6 space-y-2">
-                      <p className="text-[10px] font-black text-[#8B5E3C] tracking-widest">店家名稱</p>
-                      <input
-                        value={r.shop}
-                        onChange={(e) => updateRow(idx, { shop: e.target.value })}
-                        placeholder="例如：可不可、50嵐、清心..."
-                        className="w-full bg-[#F7F1EA] rounded-2xl px-5 h-14 text-sm font-black border border-[#EADBC8] outline-none focus:border-[#8B5E3C]"
-                      />
-                      <div className="flex gap-2 flex-wrap pt-1">
-  {shopChips.map((s) => (
-    <button
-      key={s}
-      onClick={() => updateRow(idx, { shop: s })}
-      className={[
-        "px-4 py-2 rounded-full text-[12px] font-black border transition-all",
-        r.shop === s
-          ? "bg-[#8B5E3C] text-white border-[#8B5E3C] shadow"
-          : "bg-white text-[#AF8F6F] border-[#EADBC8]",
-      ].join(" ")}
-    >
-      {s}
-    </button>
-  ))}
-</div>
-</div>
-
-                    {/* Item */}
-                    <div className="mt-6 space-y-2">
-                      <p className="text-[10px] font-black text-[#8B5E3C] tracking-widest">品項名稱</p>
-                      <input
-                        value={r.item}
-                        onChange={(e) => updateRow(idx, { item: e.target.value })}
-                        placeholder="例如：熟成紅茶、珍奶、四季春..."
-                        className="w-full bg-[#F7F1EA] rounded-2xl px-5 h-14 text-sm font-black border border-[#EADBC8] outline-none focus:border-[#8B5E3C]"
-                      />
-                      <p className="text-[10px] font-black text-[#8B5E3C]/60 pt-1">常用：</p>
-                      <div className="flex gap-2 flex-wrap">
-                        {itemChips.map((name) => (
-  <button
-    key={name}
-    onClick={() => updateRow(idx, { item: name })}
-    className="px-4 py-2 rounded-full text-[12px] font-black border bg-white text-[#8B5E3C] border-[#EADBC8] shadow-sm active:scale-[0.99]"
-  >
-    {name}
-  </button>
-))}
-                      </div>
-                    </div>
-
-                    {/* Price */}
-                    <div className="mt-7 space-y-2">
-                      <p className="text-[10px] font-black text-[#8B5E3C] tracking-widest">金額與折扣</p>
-
-                      <div className="flex flex-col gap-3">
-                        <div className="flex gap-3 items-stretch">
-                          <div className="flex-1">
-                            <div className="relative">
-                              <span className="absolute left-5 top-1/2 -translate-y-1/2 text-[#8B5E3C] font-black opacity-40">
-                                $
-                              </span>
-                              <input
-                                inputMode="numeric"
-                                value={r.price}
-                                onChange={(e) => {
-                                  const v = e.target.value.replace(/[^\d]/g, "");
-                                  updateRow(idx, { price: v });
-                                }}
-                                placeholder="0"
-                                className="w-full bg-[#F7F1EA] rounded-2xl pl-10 pr-5 h-14 text-base font-black border border-[#EADBC8] outline-none focus:border-[#8B5E3C]"
-                              />
-                            </div>
-                          </div>
-
-                          <div className="w-[150px] bg-[#F7F1EA] rounded-2xl border border-[#EADBC8] flex flex-col justify-center items-center">
-                            <p className="text-[10px] font-black text-[#8B5E3C]/60">實付</p>
-                            <p className="text-2xl font-black text-[#432818] leading-none mt-1">
-                              {finalPrice}
-                              <span className="text-[10px] font-black opacity-30 ml-1">元</span>
-                            </p>
-                          </div>
-                        </div>
-
-                        <div className="flex gap-3">
-                          <button
-                            onClick={() => updateRow(idx, { isEco: !r.isEco })}
-                            className={[
-                              "flex-1 h-12 rounded-full font-black text-sm flex items-center justify-center gap-2 border transition-all",
-                              r.isEco
-                                ? "bg-green-600 text-white border-green-600 shadow"
-                                : "bg-white text-[#AF8F6F] border-[#EADBC8]",
-                            ].join(" ")}
-                          >
-                            🌿 環保杯 -5
-                          </button>
-
-                          <button
-                            onClick={() => updateRow(idx, { isGift: !r.isGift })}
-                            className={[
-                              "flex-1 h-12 rounded-full font-black text-sm flex items-center justify-center gap-2 border transition-all",
-                              r.isGift
-                                ? "bg-yellow-500 text-white border-yellow-500 shadow"
-                                : "bg-white text-[#AF8F6F] border-[#EADBC8]",
-                            ].join(" ")}
-                          >
-                            🎁 請客（0元）
-                          </button>
-                        </div>
-
-                        <p className="text-[11px] font-black text-[#8B5E3C]/55">
-                          小提醒：請客優先（即使環保杯也會是 0 元）
-                        </p>
-                      </div>
-                    </div>
-
-                    {/* Sugar / Ice */}
-                    <div className="mt-8 space-y-4">
-                      <div>
-                        <p className="text-[10px] font-black text-[#8B5E3C] tracking-widest">甜度</p>
-                        <div className="flex gap-2 overflow-x-auto pb-1 pt-2">
-                          {SUGAR_OPTIONS.map((s) => (
-                            <button
-                              key={s}
-                              onClick={() => updateRow(idx, { sugar: s })}
-                              className={[
-                                "shrink-0 px-4 py-3 rounded-2xl text-[12px] font-black border transition-all",
-                                r.sugar === s
-                                  ? "bg-[#8B5E3C] text-white border-[#8B5E3C] shadow"
-                                  : "bg-[#F7F1EA] text-[#AF8F6F] border-[#EADBC8]",
-                              ].join(" ")}
-                            >
-                              {s}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-
-                      <div>
-                        <p className="text-[10px] font-black text-[#8B5E3C] tracking-widest">冰塊</p>
-                        <div className="flex gap-2 overflow-x-auto pb-1 pt-2">
-                          {ICE_OPTIONS.map((ic) => (
-                            <button
-                              key={ic}
-                              onClick={() => updateRow(idx, { ice: ic })}
-                              className={[
-                                "shrink-0 px-4 py-3 rounded-2xl text-[12px] font-black border transition-all",
-                                r.ice === ic
-                                  ? "bg-[#8B5E3C] text-white border-[#8B5E3C] shadow"
-                                  : "bg-[#F7F1EA] text-[#AF8F6F] border-[#EADBC8]",
-                              ].join(" ")}
-                            >
-                              {ic}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                </section>
-              );
-            })}
+            {rows.map((r, idx) => (
+              <DrinkCard
+                key={idx}
+                row={r}
+                idx={idx}
+                update={(patch) => updateRow(idx, patch)}
+                remove={() => removeRow(idx)}
+                shopChips={shopChips}
+                itemChips={itemChips}
+              />
+            ))}
 
             <button
               onClick={addRow}
-              className="w-full py-10 border-2 border-dashed border-[#EADBC8] rounded-[3rem] text-[#8B5E3C] font-black flex flex-col items-center gap-2 bg-[#FDFCFB] shadow-[0_8px_30px_rgba(67,40,24,0.04)] active:scale-[0.99]"
+              className="w-full h-14 rounded-3xl border-2 border-dashed border-tea/30 text-tea font-semibold hover:bg-milk-light"
             >
-              <span className="text-4xl leading-none">＋</span>
-              <span className="text-[12px] tracking-widest">新增一筆</span>
+              ＋ 再加一杯
             </button>
           </>
         )}
 
         {tab === "calendar" && (
-          <section className="bg-[#FDFCFB] rounded-[2.5rem] border border-[#EADBC8] shadow-[0_8px_30px_rgba(67,40,24,0.06)] p-6">
-            <div className="grid grid-cols-7 text-center text-[12px] font-black text-[#8B5E3C]/70 mb-3">
-              {["一", "二", "三", "四", "五", "六", "日"].map((d) => (
-                <div key={d}>{d}</div>
-              ))}
-            </div>
+          <>
+            <Stepper onPrev={() => shiftMonth(-1)} onNext={() => shiftMonth(1)} prevLabel="上個月" nextLabel="下個月">
+              <p className="font-round text-2xl">
+                {month}月 <span className="text-base text-tea-mute">{year}</span>
+              </p>
+            </Stepper>
 
-            <div className="grid grid-cols-7 gap-3">
-              {Array.from({ length: startWeekday }).map((_, i) => (
-                <div key={`pad-${i}`} />
-              ))}
+            <Card className="flex items-center justify-center gap-8 sm:gap-14">
+              <PearlCup key={ym} count={monthRows.length} className="h-36 sm:h-44 shrink-0" />
+              <div className="space-y-4">
+                <Stat label="這個月喝了" value={monthRows.length} unit="杯" />
+                <Stat label="花了" value={`$${sumSpend(monthRows).toLocaleString()}`} />
+              </div>
+            </Card>
 
-              {Array.from({ length: daysInMonth }).map((_, i) => {
-                const day = i + 1;
-                const ds = `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
-                const hit = monthMap[ds];
-                const firstRow = hit?.doc?.rows?.[0];
-                const shop = firstRow?.shop || "";
-                const item = firstRow?.item || "";
-                const color = hashShopColor(shop);
-
-                return (
-                  <button
-                    key={ds}
-                    onClick={() => {
-                      setDateStr(ds);
-                      setTab("form");
-                    }}
-                    className={[
-                      "relative rounded-2xl border border-[#EADBC8] bg-[#F7F1EA]/40",
-                      "h-[132px] text-left p-3 shadow-sm active:scale-[0.99]",
-                      "overflow-hidden flex flex-col",
-                      hit ? "bg-[#FDFCFB]" : "bg-[#F7F1EA]/40",
-                    ].join(" ")}
-                  >
-                      {/* 上排：日期 + 杯數 */}
-                    <div className="flex items-start justify-between shrink-0">
-                      <div className="text-[12px] font-black text-[#8B5E3C]">{day}</div>
-                      {hit ? (
-                        <div className="text-[11px] font-black text-white bg-[#8B5E3C] px-2 py-1 rounded-xl">
-                          {hit.count}
-                        </div>
-                      ) : null}
-                    </div>
-  {/* 下排：彩色卡片（吃剩餘高度） */}
-                    {hit ? (
-  <div className="mt-2 flex-1 min-h-0 overflow-hidden relative">
-    {(() => {
-      const rows = Array.isArray(hit?.doc?.rows) ? hit.doc.rows : [];
-      const show = rows.slice(0, 2);
-
-      return (
-        <div className="h-full flex flex-col gap-2">
-          {show.map((row, idx2) => {
-            const shop2 = (row?.shop || "").trim();
-            const item2 = (row?.item || "").trim();
-            const c2 = hashShopColor(shop2);
-
-return (
-  <div
-    key={idx2}
-    className={[
-      "rounded-xl overflow-hidden border",
-      c2.borderClass,
-    ].join(" ")}
-    style={c2.softStyle} // ✅ 淡色底
-  >
-    <div
-      className="h-7 px-3 flex items-center"
-      style={c2.barStyle} // ✅ 深色條
-    >
-      <span className="h-2 w-2 rounded-full" style={c2.dotStyle} />
-      <div className="text-[11px] font-black text-white truncate">
-        {shop2 || "（未填店家）"}
-      </div>
-    </div>
-
-    <div className="px-3 py-1">
-      <div className="text-[11px] font-black text-[#432818] truncate">
-        {item2 || "（未填品項）"}
-      </div>
-    </div>
-  </div>
-);
-          })}
-
-          {rows.length > 2 && (
-            <div className="absolute bottom-2 right-2 text-[11px] font-black bg-[#8B5E3C] text-white px-2 py-1 rounded-full shadow">
-              +{rows.length - 2}
-            </div>
-          )}
-        </div>
-      );
-    })()}
-  </div>
-) : (
-  <div className="mt-auto text-[11px] font-black text-[#8B5E3C]/25">—</div>
-)}
-
-                  </button>
-                );
-              })}
-            </div>
+            <section className={`${CARD} p-2.5 sm:p-5`}>
+              <div className="grid grid-cols-7 text-center text-xs text-tea-mute py-2">
+                {WEEKDAYS.map((d) => (
+                  <div key={d}>{d}</div>
+                ))}
+              </div>
+              <div className="grid grid-cols-7 gap-1 sm:gap-1.5">
+                {Array.from({ length: startWeekday }, (_, i) => (
+                  <div key={`pad-${i}`} />
+                ))}
+                {Array.from({ length: daysInMonth }, (_, i) => {
+                  const ds = `${ym}-${String(i + 1).padStart(2, "0")}`;
+                  return (
+                    <DayCell
+                      key={ds}
+                      day={i + 1}
+                      rows={rowsByDate[ds] || []}
+                      isToday={ds === todayStr()}
+                      onClick={() => goDate(ds) && setTab("form")}
+                    />
+                  );
+                })}
+              </div>
             </section>
+
+            {monthDocs.length > 0 && (
+              <Card>
+                <h2 className="font-round text-lg mb-2">這個月喝了什麼</h2>
+                <ul className="divide-y divide-milk-line">
+                  {[...monthDocs].reverse().map((d) => (
+                    <li key={d.dateStr} className="py-3 flex gap-4">
+                      <div className="w-10 shrink-0 text-center">
+                        <p className="font-round text-xl leading-tight">{Number(d.dateStr.slice(8))}</p>
+                        <p className="text-xs text-tea-mute">{weekdayOf(d.dateStr)}</p>
+                      </div>
+                      <ul className="flex-1 min-w-0 space-y-2.5">
+                        {d.rows.map((r, i) => (
+                          <li key={i} className="flex items-center gap-3">
+                            <MiniCup color={shopColor(r.shop)} className="h-7 shrink-0" />
+                            <div className="flex-1 min-w-0">
+                              <p className="font-semibold truncate">{r.item || "（未填品項）"}</p>
+                              <p className="text-xs text-tea-mute truncate">
+                                {[r.shop, taste(r)].filter(Boolean).join("・")}
+                              </p>
+                            </div>
+                            <span className="shrink-0 text-sm tabular-nums text-tea-deep">
+                              {r.isGift ? "🎁 請客" : `$${calcFinalPrice(r)}`}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    </li>
+                  ))}
+                </ul>
+              </Card>
+            )}
+          </>
         )}
 
         {tab === "insights" && (
-           <div className="space-y-6">
-    {/* ✅ 本月環保卡 */}
-    <section className="bg-[#FDFCFB] rounded-[2.5rem] border border-[#EADBC8] shadow-[0_8px_30px_rgba(67,40,24,0.06)] p-7">
-      <div className="flex items-center justify-between gap-4">
-        <div className="flex items-center gap-4">
-          <div className="h-14 w-14 rounded-2xl bg-green-50 border border-green-100 flex items-center justify-center text-2xl">
-            🌿
-          </div>
-          <div>
-            <div className="text-2xl font-black">今天也很環保喔</div>
-            <div className="text-[12px] font-black text-[#8B5E3C]/60 mt-1">
-              本月環保次數：{monthEcoCount} / {ECO_GOAL}
-            </div>
-          </div>
-        </div>
+          <>
+            <Stepper
+              onPrev={() => setYear((y) => y - 1)}
+              onNext={() => setYear((y) => y + 1)}
+              prevLabel="前一年"
+              nextLabel="後一年"
+            >
+              <p className="font-round text-2xl">{year} 年</p>
+            </Stepper>
 
-        <div className="text-right">
-          <div className="text-[11px] font-black text-[#8B5E3C]/50 tracking-widest">累計省下</div>
-          <div className="text-3xl font-black text-green-600">${monthEcoSaved}</div>
-          <div className="text-[12px] font-black text-[#8B5E3C]/70 mt-1">
-            達成率：{ecoRate}%
-          </div>
-        </div>
-      </div>  
-      
+            <Card className="grid grid-cols-2 sm:grid-cols-4 gap-5">
+              <Stat label="喝了" value={yearStats.totalCups} unit="杯" />
+              <Stat label="花了" value={`$${yearStats.totalSpend.toLocaleString()}`} />
+              <Stat label="最長連續" value={yearStats.bestStreakDays} unit="天" />
+              <Stat label="喝過" value={yearStats.shopDistinct} unit="家店" />
+            </Card>
 
-      {/* 進度條 */}
-      <div className="mt-5 w-full h-4 rounded-full bg-[#F7F1EA] border border-[#EADBC8] overflow-hidden">
-        <div className="h-full rounded-full bg-green-500" style={{ width: `${ecoRate}%` }} />
-      </div>
-    </section>
+            <Card>
+              <h2 className="font-round text-lg mb-5">{year} 年最愛</h2>
+              <div className="grid sm:grid-cols-2 gap-8">
+                <Ranking title="店家 TOP 5" list={topShops(docs, 5)} unit="杯" render={renderShop} />
+                <Ranking title="組合 TOP 5" list={topCombos(docs, 5)} unit="杯" render={renderCombo} />
+              </div>
+            </Card>
 
-    {/* ✅ 本月最愛紀錄 */}
-    <section className="bg-[#FDFCFB] rounded-[2.5rem] border border-[#EADBC8] shadow-[0_8px_30px_rgba(67,40,24,0.06)] p-7">
-      <div className="flex items-center gap-3">
-        <div className="h-12 w-12 rounded-2xl bg-white border border-[#EADBC8] flex items-center justify-center text-xl">
-          ☕
-        </div>
-        <div>
-          <div className="text-2xl font-black">本月最愛紀錄</div>
-          <div className="text-[12px] font-black text-[#8B5E3C]/60">{ym}</div>
-        </div>
-      </div>
+            <Card>
+              <h2 className="font-round text-lg mb-5">{month} 月最愛</h2>
+              <div className="grid sm:grid-cols-2 gap-8">
+                <Ranking title="店家 TOP 3" list={topShops(monthDocs, 3)} unit="杯" render={renderShop} />
+                <Ranking title="組合 TOP 3" list={topCombos(monthDocs, 3)} unit="杯" render={renderCombo} />
+              </div>
+            </Card>
 
-      <div className="mt-6 grid md:grid-cols-2 gap-6">
-        {/* 本月最愛店家 TOP3 */}
-        <div>
-          <div className="text-[12px] font-black text-[#8B5E3C]/60 tracking-widest mb-3">
-            最愛店家 TOP 3
-          </div>
-
-          <div className="space-y-3">
-            {monthTopShops.length ? (
-              monthTopShops.map((x, idx) => (
-                <div
-                  key={x.shop}
-                  className="bg-[#F7F1EA]/40 rounded-2xl px-5 py-4 flex items-center justify-between"
-                >
-                  <div className="font-black text-[#432818]">
-                    {idx + 1}. {x.shop}
-                  </div>
-                  <div className="font-black text-[#8B5E3C]">{x.count} 次</div>
-                </div>
-              ))
-            ) : (
-              <div className="text-[12px] font-black text-[#8B5E3C]/40">目前沒有資料</div>
-            )}
-          </div>
-        </div>
-
-        {/* 本月最愛組合 TOP3 */}
-        <div>
-          <div className="text-[12px] font-black text-[#8B5E3C]/60 tracking-widest mb-3">
-            最愛組合 TOP 3
-          </div>
-
-          <div className="space-y-3">
-            {monthTopCombos.length ? (
-              monthTopCombos.map((x, idx) => (
-                <div
-                  key={`${x.shop}-${x.item}-${idx}`}
-                  className="bg-[#F7F1EA]/40 rounded-2xl px-5 py-4 flex items-center justify-between gap-4"
-                >
-                  <div className="min-w-0 font-black text-[#432818] truncate">
-                    {idx + 1}. {x.shop} {x.item}（{x.sugar}/{x.ice}）
-                  </div>
-                  <div className="font-black text-[#8B5E3C] whitespace-nowrap">{x.count} 次</div>
-                </div>
-              ))
-            ) : (
-              <div className="text-[12px] font-black text-[#8B5E3C]/40">目前沒有資料</div>
-            )}
-          </div>
-        </div>
-      </div>
-    </section>
-
-    {/* ✅ 年度最愛紀錄 */}
-    <section className="bg-[#FDFCFB] rounded-[2.5rem] border border-[#EADBC8] shadow-[0_8px_30px_rgba(67,40,24,0.06)] p-7">
-      <div className="flex items-center gap-3">
-        <div className="h-12 w-12 rounded-2xl bg-white border border-[#EADBC8] flex items-center justify-center text-xl">
-          📈
-        </div>
-        <div>
-          <div className="text-2xl font-black">年度最愛紀錄</div>
-          <div className="text-[12px] font-black text-[#8B5E3C]/60">{year}</div>
-        </div>
-      </div>
-
-      <div className="mt-6 grid md:grid-cols-2 gap-6">
-        {/* 年度最愛店家 TOP5 */}
-        <div>
-          <div className="text-[12px] font-black text-[#8B5E3C]/60 tracking-widest mb-3">
-            年度最愛店家 TOP 5
-          </div>
-
-          <div className="space-y-3">
-            {yearTopShops.length ? (
-              yearTopShops.map((x, idx) => (
-                <div
-                  key={x.shop}
-                  className="bg-[#F7F1EA]/40 rounded-2xl px-5 py-4 flex items-center justify-between"
-                >
-                  <div className="font-black text-[#432818]">
-                    {idx + 1}. {x.shop}
-                  </div>
-                  <div className="font-black text-[#8B5E3C]">{x.count} 次</div>
-                </div>
-              ))
-            ) : (
-              <div className="text-[12px] font-black text-[#8B5E3C]/40">目前沒有資料</div>
-            )}
-          </div>
-        </div>
-
-        {/* 年度最佳組合 TOP5 */}
-        <div>
-          <div className="text-[12px] font-black text-[#8B5E3C]/60 tracking-widest mb-3">
-            年度最佳組合 TOP 5
-          </div>
-
-          <div className="space-y-3">
-            {yearTopCombos.length ? (
-              yearTopCombos.map((x, idx) => (
-                <div
-                  key={`${x.shop}-${x.item}-${idx}`}
-                  className="bg-[#F7F1EA]/40 rounded-2xl px-5 py-4 flex items-center justify-between gap-4"
-                >
-                  <div className="min-w-0 font-black text-[#432818] truncate">
-                    {idx + 1}. {x.shop} {x.item}（{x.sugar}/{x.ice}）
-                  </div>
-                  <div className="font-black text-[#8B5E3C] whitespace-nowrap">{x.count} 杯</div>
-                </div>
-              ))
-            ) : (
-              <div className="text-[12px] font-black text-[#8B5E3C]/40">目前沒有資料</div>
-            )}
-          </div>
-        </div>
-      </div>
-    </section>
-
-    {/* ✅ 你喝掉…（換算省下的錢） */}
-    <section className="bg-[#FDFCFB] rounded-[2.5rem] border border-[#EADBC8] shadow-[0_8px_30px_rgba(67,40,24,0.06)] p-7">
-      <div className="flex items-center gap-3">
-        <div className="h-12 w-12 rounded-2xl bg-white border border-[#EADBC8] flex items-center justify-center text-xl">
-          🌀
-        </div>
-        <div>
-          <div className="text-2xl font-black">你喝掉...</div>
-          <div className="text-[12px] font-black text-[#8B5E3C]/60">
-            用「本月環保省下的錢」換算
-          </div>
-        </div>
-      </div>
-
-      <div className="mt-6 space-y-6">
-        {equivProgress.map((x) => {
-          const pct = Math.min(100, Math.round(x.ratio * 100));
-          return (
-            <div key={x.name} className="bg-[#F7F1EA]/40 rounded-2xl p-5 border border-[#EADBC8]">
-              <div className="flex items-center justify-between gap-4">
-                <div className="flex items-center gap-4">
-                  <div className="h-12 w-12 rounded-2xl bg-white border border-[#EADBC8] flex items-center justify-center text-xl">
-                    {x.icon}
-                  </div>
-                  <div>
-                    <div className="text-xl font-black">{x.name}</div>
-                    <div className="text-[12px] font-black text-[#8B5E3C]/50">
-                      市價約 ${x.price.toLocaleString()}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="text-right font-black">
-                  <div className="text-[13px] text-[#8B5E3C]/60">已喝掉</div>
-                  <div className="text-xl text-blue-600">
-                    {x.ratio.toFixed(1)} {x.unit}
-                  </div>
-                </div>
+            <Card>
+              <div className="flex items-baseline justify-between gap-3">
+                <h2 className="font-round text-lg">🌿 {month} 月環保杯</h2>
+                <p className="text-sm text-tea-mute">
+                  {ecoCount} / {ECO_GOAL} 次・省下 ${ecoSaved}
+                </p>
+              </div>
+              <div className="mt-3 h-3 rounded-full bg-leaf-soft overflow-hidden">
+                <div className="h-full rounded-full bg-leaf" style={{ width: `${ecoRate}%` }} />
               </div>
 
-              <div className="mt-4 w-full h-4 rounded-full bg-[#F7F1EA] border border-[#EADBC8] overflow-hidden">
-                <div className="h-full rounded-full bg-blue-500"
-                 style={{ width: `${pct}%` }} />
-              </div>
-            </div>
-          );
-        })}
-      </div>
-    </section>
-   </div>
-)}
-</main>
-  </div>
-  );}
+              <p className="mt-6 text-sm text-tea-mute">省下的錢可以換</p>
+              <ul className="mt-3 space-y-3">
+                {EQUIVS.map((x) => (
+                  <li key={x.name} className="flex items-center gap-3">
+                    <span className="text-xl">{x.icon}</span>
+                    <span className="flex-1 min-w-0">
+                      <span className="font-semibold">{x.name}</span>
+                      <span className="block text-xs text-tea-mute">市價約 ${x.price.toLocaleString()}</span>
+                    </span>
+                    <span className="font-round text-tea tabular-nums">
+                      {(ecoSaved / x.price).toFixed(1)} {x.unit}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </Card>
+          </>
+        )}
+      </main>
+
+      <nav className="sm:hidden fixed bottom-0 inset-x-0 z-40 px-4 pb-[max(12px,env(safe-area-inset-bottom))] pointer-events-none">
+        <div className="pointer-events-auto flex gap-1 p-1.5 rounded-full bg-milk-light shadow-[0_4px_24px_rgba(59,36,23,0.18)]">
+          <TabButtons tab={tab} setTab={setTab} mobile />
+        </div>
+      </nav>
+    </div>
+  );
+}

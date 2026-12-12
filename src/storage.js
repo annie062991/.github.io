@@ -183,19 +183,22 @@ export function buildYearStats(year) {
     shopDistinct,
   };
 }
-// ------- 最常用的店家或品項（次數多的在前，一樣多就比誰最近喝過）-------
+// ------- 最常用的店家或品項（杯數多、而且越近期的排越前面）-------
+const HALF_LIFE_DAYS = 45; // 每過 45 天，一杯的分量減半，最近喝的才排得上來
 export function mostUsed(field, limit) {
-  const stats = new Map(); // 名稱 -> { count, last }
+  const stats = new Map(); // 名稱 -> { score, last }
   for (const dateStr of listDays()) {
+    const age = Math.max(0, (Date.now() - new Date(`${dateStr}T00:00`)) / 86400000);
+    const weight = 0.5 ** (age / HALF_LIFE_DAYS);
     for (const r of loadDay(dateStr)?.rows || []) {
       const name = (r?.[field] || "").trim();
       if (!name) continue;
-      const x = stats.get(name) || { count: 0, last: "" };
-      stats.set(name, { count: x.count + 1, last: dateStr > x.last ? dateStr : x.last });
+      const x = stats.get(name) || { score: 0, last: "" };
+      stats.set(name, { score: x.score + weight, last: dateStr > x.last ? dateStr : x.last });
     }
   }
   return [...stats]
-    .sort(([, a], [, b]) => b.count - a.count || b.last.localeCompare(a.last))
+    .sort(([, a], [, b]) => b.score - a.score || b.last.localeCompare(a.last))
     .slice(0, limit)
     .map(([name]) => name);
 }

@@ -387,7 +387,6 @@ export default function App() {
   const [year, setYear] = useState(now.getFullYear());
   const [month, setMonth] = useState(now.getMonth() + 1); // 1..12
   const [rows, setRows] = useState([emptyRow()]);
-  const [justSaved, setJustSaved] = useState(false);
   const [undo, setUndo] = useState(null); // { dateStr, rows, text }
 
   // 最後一次載入或存檔時的表單內容，用來判斷有沒有還沒存的修改
@@ -405,12 +404,6 @@ export default function App() {
     setRows(next);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dateStr, cloudRev]);
-
-  useEffect(() => {
-    if (!justSaved) return;
-    const t = setTimeout(() => setJustSaved(false), 1800);
-    return () => clearTimeout(t);
-  }, [justSaved]);
 
   useEffect(() => {
     if (!undo) return;
@@ -442,10 +435,18 @@ export default function App() {
     setSavedRev((v) => v + 1); // 讓月曆、分析立刻更新
   };
 
+  // 存檔後直接回到那個月的月曆
   const save = () => {
+    const before = loadDay(dateStr)?.rows || [];
     cleanRef.current = { dateStr, json: JSON.stringify(rows) };
     storeDay(dateStr, filled);
-    setJustSaved(true);
+    const [y, m, d] = dateStr.split("-").map(Number);
+    const text = filled.length ? `${m}/${d} 已存檔，共 ${filled.length} 杯` : `${m}/${d} 的紀錄已清空`;
+    setUndo(filled.length || before.length ? { dateStr, rows: before, text } : null);
+    setYear(y);
+    setMonth(m);
+    setTab("calendar");
+    window.scrollTo(0, 0);
   };
 
   // 在月曆清單上直接改某一天，馬上存檔；如果表單正開著同一天也要跟著換
@@ -506,12 +507,9 @@ export default function App() {
             {tab === "form" && (
               <button
                 onClick={save}
-                className={[
-                  "h-11 px-6 rounded-full text-white font-semibold whitespace-nowrap active:scale-95 transition",
-                  justSaved ? "bg-leaf" : "bg-tea hover:bg-tea-deep",
-                ].join(" ")}
+                className="h-11 px-6 rounded-full bg-tea hover:bg-tea-deep text-white font-semibold whitespace-nowrap active:scale-95 transition"
               >
-                {justSaved ? "已存檔" : "存檔"}
+                存檔
               </button>
             )}
           </div>

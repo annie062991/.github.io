@@ -4,6 +4,9 @@
 import { KEY_PREFIX, loadDay, saveDay, deleteDay, listDays } from "./storage";
 
 const DIRTY_KEY = "tea-archive-pro::dirty";
+// 資料庫剛寫完時可能還讀到舊資料，所以剛上傳的日期先以本機為準
+const RECENT_KEY = "tea-archive-pro::recent"; // { 日期: 上傳時間 }
+const RECENT_MS = 30000;
 
 // GitHub Pages 沒有 API，只有部署在 Vercel（根路徑）時才同步
 export const CLOUD = import.meta.env.BASE_URL === "/";
@@ -34,6 +37,15 @@ function getDirty() {
 const setDirty = (set) => localStorage.setItem(DIRTY_KEY, JSON.stringify([...set]));
 const raw = (d) => localStorage.getItem(KEY_PREFIX + d);
 
+function getRecent() {
+  try {
+    const all = Object.entries(JSON.parse(localStorage.getItem(RECENT_KEY)) || {});
+    return Object.fromEntries(all.filter(([, t]) => Date.now() - t < RECENT_MS));
+  } catch {
+    return {};
+  }
+}
+
 async function api(method, body) {
   const r = await fetch("/api/days", {
     method,
@@ -54,6 +66,9 @@ async function pushDirty() {
   const left = getDirty();
   for (const [d, before] of sent) if (raw(d) === before) left.delete(d);
   setDirty(left);
+  const recent = getRecent();
+  for (const [d] of sent) recent[d] = Date.now();
+  localStorage.setItem(RECENT_KEY, JSON.stringify(recent));
 }
 
 async function run() {
@@ -69,12 +84,12 @@ async function run() {
       return emit("ok");
     }
 
-    const dirty = getDirty();
+    const keep = new Set([...getDirty(), ...Object.keys(getRecent())]);
     for (const [d, rows] of Object.entries(days)) {
-      if (!dirty.has(d)) saveDay(d, rows);
+      if (!keep.has(d)) saveDay(d, rows);
     }
     for (const d of listDays()) {
-      if (!(d in days) && !dirty.has(d)) deleteDay(d);
+      if (!(d in days) && !keep.has(d)) deleteDay(d);
     }
     rev += 1;
     emit("ok");

@@ -183,107 +183,19 @@ export function buildYearStats(year) {
     shopDistinct,
   };
 }
-// ------- Collect unique shops/items from ALL saved docs -------
-export function collectUniqueShops(limit = 12) {
-  const set = new Set();
-
-  // 由新到舊掃 localStorage（越新的越先進 chips）
-  const keys = [];
-  for (let i = 0; i < localStorage.length; i++) {
-    const k = localStorage.key(i);
-    if (k && k.startsWith(KEY_PREFIX)) keys.push(k);
-  }
-
-  // 依日期新→舊排序（key 裡含 dateStr）
-  keys.sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
-
-  for (const k of keys) {
-    const dateStr = k.slice(KEY_PREFIX.length);
-    const doc = loadDay(dateStr);
-    const rows = Array.isArray(doc?.rows) ? doc.rows : [];
-
-    for (const r of rows) {
-      const shop = (r?.shop || "").trim();
-      if (!shop) continue;
-      if (!set.has(shop)) set.add(shop);
-      if (set.size >= limit) return Array.from(set);
+// ------- 最常用的店家或品項（次數多的在前，一樣多就比誰最近喝過）-------
+export function mostUsed(field, limit) {
+  const stats = new Map(); // 名稱 -> { count, last }
+  for (const dateStr of listDays()) {
+    for (const r of loadDay(dateStr)?.rows || []) {
+      const name = (r?.[field] || "").trim();
+      if (!name) continue;
+      const x = stats.get(name) || { count: 0, last: "" };
+      stats.set(name, { count: x.count + 1, last: dateStr > x.last ? dateStr : x.last });
     }
   }
-
-  return Array.from(set);
-}
-
-export function collectUniqueItems(limit = 12) {
-  const set = new Set();
-
-  const keys = [];
-  for (let i = 0; i < localStorage.length; i++) {
-    const k = localStorage.key(i);
-    if (k && k.startsWith(KEY_PREFIX)) keys.push(k);
-  }
-
-  keys.sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
-
-  for (const k of keys) {
-    const dateStr = k.slice(KEY_PREFIX.length);
-    const doc = loadDay(dateStr);
-    const rows = Array.isArray(doc?.rows) ? doc.rows : [];
-
-    for (const r of rows) {
-      const item = (r?.item || "").trim();
-      if (!item) continue;
-      if (!set.has(item)) set.add(item);
-      if (set.size >= limit) return Array.from(set);
-    }
-  }
-
-  return Array.from(set);
-}
-// ------- Collect shops sorted by frequency (desc), tie -> recency -------
-export function collectUniqueShopsByCount(limit = 12) {
-  const countMap = new Map(); // shop -> count
-  const lastSeenMap = new Map(); // shop -> latest dateStr (string)
-
-  const keys = [];
-  for (let i = 0; i < localStorage.length; i++) {
-    const k = localStorage.key(i);
-    if (k && k.startsWith(KEY_PREFIX)) keys.push(k);
-  }
-
-  // 日期新 -> 舊（讓 lastSeen 只要第一次看到就是最新）
-  keys.sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
-
-  for (const k of keys) {
-    const dateStr = k.slice(KEY_PREFIX.length);
-    const doc = loadDay(dateStr);
-    const rows = Array.isArray(doc?.rows) ? doc.rows : [];
-
-    for (const r of rows) {
-      const shop = (r?.shop || "").trim();
-      if (!shop) continue;
-
-      countMap.set(shop, (countMap.get(shop) || 0) + 1);
-
-      // 新到舊掃描：第一次遇到就是最近
-      if (!lastSeenMap.has(shop)) lastSeenMap.set(shop, dateStr);
-    }
-  }
-
-  // 轉成陣列排序
-  const list = Array.from(countMap.entries()).map(([shop, count]) => ({
-    shop,
-    count,
-    lastSeen: lastSeenMap.get(shop) || "0000-00-00",
-  }));
-
-  list.sort((a, b) => {
-    // 1) 次數多的在前
-    if (b.count !== a.count) return b.count - a.count;
-    // 2) 次數一樣，最近出現的在前
-    if (b.lastSeen !== a.lastSeen) return b.lastSeen > a.lastSeen ? 1 : -1;
-    // 3) 再一樣就字母排序（穩定）
-    return a.shop.localeCompare(b.shop, "zh-Hant");
-  });
-
-  return list.slice(0, limit).map((x) => x.shop);
+  return [...stats]
+    .sort(([, a], [, b]) => b.count - a.count || b.last.localeCompare(a.last))
+    .slice(0, limit)
+    .map(([name]) => name);
 }

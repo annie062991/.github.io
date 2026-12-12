@@ -11,8 +11,7 @@ import {
   buildYearStats,
   topShops,
   topCombos,
-  collectUniqueShopsByCount,
-  collectUniqueItems,
+  mostUsed,
 } from "./storage";
 
 const SUGAR_OPTIONS = ["無糖", "一分", "微糖", "半糖", "少糖", "全糖", "固定"];
@@ -21,11 +20,7 @@ const ICE_OPTIONS = ["去冰", "微冰", "少冰", "正常", "常溫", "熱", "�
 const FAVOR_SHOPS = ["麻古", "清心福全", "茶湯會", "八曜和茶", "自己來", "一沐日"];
 const FAVOR_ITEMS = ["梅子綠茶", "優多綠茶", "鐵觀音奶茶", "牧場黑烏龍 乳茶"];
 
-const ECO_GOAL = 6;
-const EQUIVS = [
-  { name: "日本來回機票", price: 15000, unit: "張", icon: "✈️" },
-  { name: "Nintendo Switch 2", price: 12000, unit: "台", icon: "🎮" },
-];
+const CHIP_COUNT = 5; // 常用店家、品項各顯示幾個
 
 const TABS = [
   { key: "form", label: "記一杯", title: "對戰記錄" },
@@ -83,6 +78,17 @@ function calcFinalPrice(row) {
 const sumSpend = (rows) => rows.reduce((acc, r) => acc + calcFinalPrice(r), 0);
 const shopColor = (shop) => hashShopColor(shop).barStyle.backgroundColor;
 const taste = (x) => [x.sugar, x.ice].filter(Boolean).join("・");
+
+// 同一天一模一樣的飲料合併顯示，idxs 是它們在 rows 裡的位置
+function groupRows(rows) {
+  const groups = new Map();
+  rows.forEach((row, i) => {
+    const key = JSON.stringify([row.shop, row.item, row.sugar, row.ice, row.price, row.isEco, row.isGift]);
+    if (!groups.has(key)) groups.set(key, { key, row, idxs: [] });
+    groups.get(key).idxs.push(i);
+  });
+  return [...groups.values()];
+}
 
 // ===== 小元件 =====
 const CARD = "bg-milk-light rounded-3xl shadow-[0_2px_16px_rgba(110,69,40,0.08)]";
@@ -205,6 +211,21 @@ function TabButtons({ tab, setTab, mobile }) {
   ));
 }
 
+function CupCounter({ name, count, onMinus, onPlus }) {
+  const btn = "h-10 w-9 text-lg text-tea active:scale-90 transition-transform";
+  return (
+    <div className="shrink-0 flex items-center rounded-full bg-milk">
+      <button onClick={onMinus} aria-label={`${name} 少一杯`} className={btn}>
+        −
+      </button>
+      <span className="min-w-[14px] text-center font-round tabular-nums">{count}</span>
+      <button onClick={onPlus} aria-label={`${name} 多一杯`} className={btn}>
+        ＋
+      </button>
+    </div>
+  );
+}
+
 // ===== 一杯飲料的表單 =====
 function DrinkCard({ row: r, idx, update, remove, shopChips, itemChips }) {
   const input =
@@ -295,16 +316,6 @@ function DrinkCard({ row: r, idx, update, remove, shopChips, itemChips }) {
         </div>
         <div className="flex gap-2">
           <button
-            onClick={() => update({ isEco: !r.isEco })}
-            aria-pressed={r.isEco}
-            className={[
-              "flex-1 h-11 rounded-full text-sm transition-colors",
-              r.isEco ? "bg-leaf text-white font-semibold" : "bg-leaf-soft text-leaf",
-            ].join(" ")}
-          >
-            🌿 環保杯 −5
-          </button>
-          <button
             onClick={() => update({ isGift: !r.isGift })}
             aria-pressed={r.isGift}
             className={[
@@ -377,6 +388,7 @@ export default function App() {
   const [month, setMonth] = useState(now.getMonth() + 1); // 1..12
   const [rows, setRows] = useState([emptyRow()]);
   const [justSaved, setJustSaved] = useState(false);
+  const [undo, setUndo] = useState(null); // { dateStr, rows, text }
 
   // 最後一次載入或存檔時的表單內容，用來判斷有沒有還沒存的修改
   const cleanRef = useRef({ dateStr: "", json: "" });
@@ -400,6 +412,12 @@ export default function App() {
     return () => clearTimeout(t);
   }, [justSaved]);
 
+  useEffect(() => {
+    if (!undo) return;
+    const t = setTimeout(() => setUndo(null), 6000);
+    return () => clearTimeout(t);
+  }, [undo]);
+
   // 換日期前，提醒還沒存檔的內容；回傳有沒有換成功
   const goDate = (ds) => {
     if (!ds || ds === dateStr) return true;
@@ -417,22 +435,43 @@ export default function App() {
       return next.length ? next : [emptyRow()];
     });
 
-  const save = () => {
-    if (filled.length === 0) deleteDay(dateStr); // 清空就直接刪除那天紀錄
-    else saveDay(dateStr, filled);
-    cleanRef.current = { dateStr, json: JSON.stringify(rows) };
-    markChanged(dateStr);
+  const storeDay = (ds, dayRows) => {
+    if (dayRows.length === 0) deleteDay(ds); // 清空就直接刪除那天紀錄
+    else saveDay(ds, dayRows);
+    markChanged(ds);
     setSavedRev((v) => v + 1); // 讓月曆、分析立刻更新
+  };
+
+  const save = () => {
+    cleanRef.current = { dateStr, json: JSON.stringify(rows) };
+    storeDay(dateStr, filled);
     setJustSaved(true);
+  };
+
+  // 在月曆清單上直接改某一天，馬上存檔；如果表單正開著同一天也要跟著換
+  const applyDay = (ds, dayRows) => {
+    if (ds === dateStr) {
+      if (hasUnsaved() && !window.confirm("這天在「記一杯」還有沒存檔的修改，要放棄嗎？")) return false;
+      const next = dayRows.length ? dayRows : [emptyRow()];
+      cleanRef.current = { dateStr, json: JSON.stringify(next) };
+      setRows(next);
+    }
+    storeDay(ds, dayRows);
+    return true;
+  };
+  const editDay = (doc, dayRows, removed) => {
+    if (!applyDay(doc.dateStr, dayRows)) return;
+    const text = removed && `${Number(doc.dateStr.slice(5, 7))}/${Number(doc.dateStr.slice(8))} ${removed.item || removed.shop} 少一杯`;
+    setUndo(removed ? { dateStr: doc.dateStr, rows: doc.rows, text } : null);
   };
 
   /* eslint-disable react-hooks/exhaustive-deps -- storageRev 變了就要重讀 localStorage */
   const shopChips = useMemo(() => {
-    const dynamic = collectUniqueShopsByCount(12);
+    const dynamic = mostUsed("shop", CHIP_COUNT);
     return dynamic.length ? dynamic : FAVOR_SHOPS;
   }, [storageRev]);
   const itemChips = useMemo(() => {
-    const dynamic = collectUniqueItems(12);
+    const dynamic = mostUsed("item", CHIP_COUNT);
     return dynamic.length ? dynamic : FAVOR_ITEMS;
   }, [storageRev]);
   const yearStats = useMemo(() => buildYearStats(year), [year, storageRev]);
@@ -451,11 +490,6 @@ export default function App() {
     setYear(d.getFullYear());
     setMonth(d.getMonth() + 1);
   };
-
-  // 環保杯：每次省 5 元（請客那杯不算省）
-  const ecoCount = monthRows.filter((r) => r.isEco).length;
-  const ecoSaved = monthRows.filter((r) => r.isEco && !r.isGift).length * 5;
-  const ecoRate = Math.min(100, Math.round((ecoCount / ECO_GOAL) * 100));
 
   return (
     <div className="min-h-screen pb-28 sm:pb-12">
@@ -578,7 +612,8 @@ export default function App() {
 
             {monthDocs.length > 0 && (
               <Card>
-                <h2 className="font-round text-lg mb-2">這個月喝了什麼</h2>
+                <h2 className="font-round text-lg">這個月喝了什麼</h2>
+                <p className="text-sm text-tea-mute mt-1 mb-2">幫別人買的按 − 扣掉；點飲料名稱可以改內容。</p>
                 <ul className="divide-y divide-milk-line">
                   {[...monthDocs].reverse().map((d) => (
                     <li key={d.dateStr} className="py-3 flex gap-4">
@@ -587,18 +622,26 @@ export default function App() {
                         <p className="text-xs text-tea-mute">{weekdayOf(d.dateStr)}</p>
                       </div>
                       <ul className="flex-1 min-w-0 space-y-2.5">
-                        {d.rows.map((r, i) => (
-                          <li key={i} className="flex items-center gap-3">
+                        {groupRows(d.rows).map(({ key, row: r, idxs }) => (
+                          <li key={key} className="flex items-center gap-3">
                             <MiniCup color={shopColor(r.shop)} className="h-7 shrink-0" />
-                            <div className="flex-1 min-w-0">
-                              <p className="font-semibold truncate">{r.item || "（未填品項）"}</p>
-                              <p className="text-xs text-tea-mute truncate">
-                                {[r.shop, taste(r)].filter(Boolean).join("・")}
-                              </p>
-                            </div>
-                            <span className="shrink-0 text-sm tabular-nums text-tea-deep">
-                              {r.isGift ? "🎁 請客" : `$${calcFinalPrice(r)}`}
-                            </span>
+                            <button
+                              onClick={() => goDate(d.dateStr) && setTab("form")}
+                              className="flex-1 min-w-0 text-left"
+                            >
+                              <span className="block font-semibold truncate">{r.item || "（未填品項）"}</span>
+                              <span className="block text-xs text-tea-mute">
+                                {[r.isGift ? "🎁 請客" : `$${calcFinalPrice(r)}`, r.shop, taste(r)]
+                                  .filter(Boolean)
+                                  .join("・")}
+                              </span>
+                            </button>
+                            <CupCounter
+                              name={r.item || r.shop}
+                              count={idxs.length}
+                              onMinus={() => editDay(d, d.rows.filter((_, i) => i !== idxs.at(-1)), r)}
+                              onPlus={() => editDay(d, d.rows.toSpliced(idxs.at(-1) + 1, 0, { ...r }))}
+                            />
                           </li>
                         ))}
                       </ul>
@@ -643,37 +686,26 @@ export default function App() {
                 <Ranking title="組合 TOP 3" list={topCombos(monthDocs, 3)} unit="杯" render={renderCombo} />
               </div>
             </Card>
-
-            <Card>
-              <div className="flex items-baseline justify-between gap-3">
-                <h2 className="font-round text-lg">🌿 {month} 月環保杯</h2>
-                <p className="text-sm text-tea-mute">
-                  {ecoCount} / {ECO_GOAL} 次・省下 ${ecoSaved}
-                </p>
-              </div>
-              <div className="mt-3 h-3 rounded-full bg-leaf-soft overflow-hidden">
-                <div className="h-full rounded-full bg-leaf" style={{ width: `${ecoRate}%` }} />
-              </div>
-
-              <p className="mt-6 text-sm text-tea-mute">省下的錢可以換</p>
-              <ul className="mt-3 space-y-3">
-                {EQUIVS.map((x) => (
-                  <li key={x.name} className="flex items-center gap-3">
-                    <span className="text-xl">{x.icon}</span>
-                    <span className="flex-1 min-w-0">
-                      <span className="font-semibold">{x.name}</span>
-                      <span className="block text-xs text-tea-mute">市價約 ${x.price.toLocaleString()}</span>
-                    </span>
-                    <span className="font-round text-tea tabular-nums">
-                      {(ecoSaved / x.price).toFixed(1)} {x.unit}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </Card>
           </>
         )}
       </main>
+
+      {undo && (
+        <div
+          role="status"
+          className="fixed inset-x-0 bottom-[calc(84px+env(safe-area-inset-bottom))] sm:bottom-6 z-50 px-4 flex justify-center pointer-events-none"
+        >
+          <div className="pointer-events-auto max-w-full flex items-center gap-2 pl-5 pr-2 py-1.5 rounded-full bg-ink text-white text-sm shadow-lg">
+            <span className="truncate">{undo.text}</span>
+            <button
+              onClick={() => applyDay(undo.dateStr, undo.rows) && setUndo(null)}
+              className="shrink-0 h-9 px-3 rounded-full font-semibold text-[#F3C98F]"
+            >
+              復原
+            </button>
+          </div>
+        </div>
+      )}
 
       <nav className="sm:hidden fixed bottom-0 inset-x-0 z-40 px-4 pb-[max(12px,env(safe-area-inset-bottom))] pointer-events-none">
         <div className="pointer-events-auto flex gap-1 p-1.5 rounded-full bg-milk-light shadow-[0_4px_24px_rgba(59,36,23,0.18)]">

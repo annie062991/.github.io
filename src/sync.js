@@ -3,13 +3,12 @@
 // 還沒傳上去的日期記在 DIRTY_KEY，連不上時先留在這台裝置，下次再補傳。
 import { KEY_PREFIX, loadDay, saveDay, deleteDay, listDays } from "./storage";
 
-const PASS_KEY = "tea-archive-pro::pass";
 const DIRTY_KEY = "tea-archive-pro::dirty";
 
 // GitHub Pages 沒有 API，只有部署在 Vercel（根路徑）時才同步
 export const CLOUD = import.meta.env.BASE_URL === "/";
 
-let state = CLOUD ? "syncing" : "off"; // off | syncing | ok | need-pass | wrong-pass | error
+let state = CLOUD ? "syncing" : "off"; // off | syncing | ok | error
 let rev = 0; // 每次從雲端套用資料就 +1
 let snapshot = { state, rev };
 const listeners = new Set();
@@ -39,17 +38,10 @@ async function api(method, body) {
   const r = await fetch("/api/days", {
     method,
     cache: "no-store",
-    headers: {
-      "content-type": "application/json",
-      "x-tea-key": encodeURIComponent(localStorage.getItem(PASS_KEY) || ""),
-    },
+    headers: { "content-type": "application/json" },
     body: body ? JSON.stringify(body) : undefined,
   });
-  if (r.status === 401) {
-    localStorage.removeItem(PASS_KEY);
-    throw new Error("wrong-pass");
-  }
-  if (!r.ok) throw new Error("error");
+  if (!r.ok) throw new Error(`sync ${r.status}`);
   return r.json();
 }
 
@@ -65,7 +57,6 @@ async function pushDirty() {
 }
 
 async function run() {
-  if (!localStorage.getItem(PASS_KEY)) return emit("need-pass");
   emit("syncing");
   try {
     await pushDirty();
@@ -87,8 +78,8 @@ async function run() {
     }
     rev += 1;
     emit("ok");
-  } catch (e) {
-    emit(e.message === "wrong-pass" ? "wrong-pass" : "error");
+  } catch {
+    emit("error");
   }
 }
 
@@ -106,15 +97,10 @@ export function markChanged(dateStr) {
   sync();
 }
 
-export function login(pass) {
-  localStorage.setItem(PASS_KEY, pass);
-  return sync();
-}
-
 if (CLOUD) {
   sync();
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && localStorage.getItem(PASS_KEY)) sync();
+    if (document.visibilityState === "visible") sync();
   });
   window.addEventListener("online", sync);
 }
